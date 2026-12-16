@@ -302,6 +302,70 @@ def voigt(v, a):
 
     return res
 
+
+
+def line_damping(line, atom, iz: int, atmosphere, nH_ground: float) -> float:
+    """
+    Total damping rate Gamma [s^-1] for one line at one depth: the sum of the natural width
+    and every configured elastic (collisional) broadening term.
+
+    Gamma is a *full* width in s^-1, so the Voigt damping parameter is a = Gamma/(4 pi dnuD)
+    (the Lorentzian HWHM in ordinary frequency is Gamma/4pi).
+    """
+    total = 0.0
+    for natural in line.broadening.natural:
+        if natural.get("type") == "RadiativeBroadening":
+            total += natural.get("gamma", 0.0)
+        else:
+            raise NotImplementedError(f"Natural broadening type {natural.get('type')} not implemented.")
+
+    T = atmosphere.temp[iz]
+    ne = atmosphere.ne[iz]
+    for elastic in line.broadening.elastic:
+        etype = elastic.get("type")
+        if etype == "VdwUnsold":
+            total += line.vdw_cross * T**0.3 * nH_ground
+        elif etype == "QuadraticStarkBroadening":
+            total += line.stark_c23 * line.stark_vrel_factor * T**(1.0/6.0) * ne
+        elif etype == "HydrogenLinearStarkBroadening":
+            total += line.lin_stark_factor * ne**(2.0/3.0)
+        elif etype == "VdwBarklem":
+            total += (line.barklem_c0 * T**(0.5 * (1.0 - line.barklem_c1))
+                      + line.vdw_cross * T**0.3) * nH_ground
+        elif etype == "MultiplicativeStarkBroadening":
+            total += line.mult_stark_coeff * ne
+        else:
+            raise NotImplementedError(f"Elastic broadening type {etype} not implemented.")
+    return total
+
+
+def line_profile(line, atom, iz: int, freq_grid: np.ndarray, atmosphere, nH_ground: float) -> np.ndarray:
+    """
+    Normalised Voigt profile phi_nu [Hz^-1] on the global frequency grid, zero outside the
+    line's own window.
+
+    Single source of truth for the profile: main.py's J-bar/Lambda*-bar loop and
+    get_RT_coefficients must use bit-identical profiles or the MALI preconditioning breaks
+    (the opacity ratio chi_line/chi_total would be inconsistent with the operator it
+    weights). These were previously two verbatim copies (audit F-009).
+
+    Normalisation uses the per-line quadrature weights, not the global ones -- see
+    atoms.compute_line_frequency_weights and audit F-002.
+    """
+    dnuD = atom.doppler_widths[iz, line_index(atom, line)]
+    a_damp = line_damping(line, atom, iz, atmosphere, nH_ground) / (4.0 * np.pi * dnuD)
+    voigt_line = voigt((freq_grid - line.nu0) / dnuD, a_damp).real
+    voigt_line[~line.grid_mask] = 0.0
+    return voigt_line / np.sum(voigt_line * line.freq_weights)
+
+
+def line_index(atom, line) -> int:
+    """Index of `line` within `atom.lines` (needed to address the doppler_widths table)."""
+    for il, ln in enumerate(atom.lines):
+        if ln is line:
+            return il
+    raise ValueError("line does not belong to this atom")
+
 # --------------------------------------------------------------------------
 # RT coefficients and continiuum opacities
 def get_RT_coefficients(iz: int, freq_grid: np.ndarray, weigths_freq_grid: np.ndarray,
@@ -310,6 +374,7 @@ def get_RT_coefficients(iz: int, freq_grid: np.ndarray, weigths_freq_grid: np.nd
     
     emis = np.zeros_like(freq_grid)
     abs = np.zeros_like(freq_grid)
+    ne_scale = atmosphere.ne[iz] / max(atmosphere.ne_bg[iz], 1e-20)
 
     h_atom = next((a for a in atoms if a.name == "H"), None)
     # True ground state hydrogen mapping. Falls back to background total H if not existing in config.
@@ -320,38 +385,12 @@ def get_RT_coefficients(iz: int, freq_grid: np.ndarray, weigths_freq_grid: np.nd
         # Add the line contributions (Bound-Bound)
         for il, line in enumerate(atom.lines):
             
-            total_damping = 0.0
-            dop_freq = (freq_grid - line.nu0)/atom.doppler_widths[iz, il]
-
-            for natural in line.broadening.natural:
-                if natural.get("type") == "RadiativeBroadening":
-                    total_damping += natural.get("gamma", 0.0)
-                else:
-                    raise NotImplementedError(f"Natural broadening type {natural.get('type')} not implemented.")
-
-            for elastic in line.broadening.elastic:
-                if elastic.get("type") == "VdwUnsold":
-                    total_damping += line.vdw_cross * atmosphere.temp[iz]**0.3 * nHGround
-                elif elastic.get("type") == "QuadraticStarkBroadening":
-                    total_damping += line.stark_c23 * line.stark_vrel_factor * atmosphere.temp[iz]**(1.0/6.0) * atmosphere.ne[iz]
-                elif elastic.get("type") == "HydrogenLinearStarkBroadening":
-                    total_damping += line.lin_stark_factor * atmosphere.ne[iz]**(2.0/3.0)
-                else:
-                    raise NotImplementedError(f"Elastic broadening type {elastic.get('type')} not implemented.")
-
-            a_damp = total_damping / (4.0* np.pi * atom.doppler_widths[iz, il])
-
-            voigt_line = voigt(dop_freq, a_damp).real
-
-            # Truncate outside the line's own physical grid boundary
-            mask = np.abs(freq_grid - line.nu0) <= line.max_delta_nu
-            voigt_line[~mask] = 0.0
-
-            voigt_norm = voigt_line / np.sum(voigt_line*weigths_freq_grid)
+            voigt_norm = line_profile(line, atom, iz, freq_grid, atmosphere, nHGround)
 
             n_u = atom.populations[iz, line.upper_level_index]
             n_l = atom.populations[iz, line.lower_level_index]
 
+            # TO CHECK: efect of using line.nu0 instead of freq_grid
             emis += (h_CGS*line.nu0/(4*np.pi))* n_u * line.Aul * voigt_norm
             abs +=  (h_CGS*line.nu0/(4*np.pi))* voigt_norm * (n_l*line.Blu - n_u*line.Bul)
 
@@ -360,18 +399,20 @@ def get_RT_coefficients(iz: int, freq_grid: np.ndarray, weigths_freq_grid: np.nd
             
             n_l = atom.populations[iz, cont.lower_level_index]
             n_u = atom.populations[iz, cont.upper_level_index]
-            n_l_star = atom.lte_populations[iz, cont.lower_level_index]
-            n_u_star = atom.lte_populations[iz, cont.upper_level_index]
+            # This ratio was cached at ne_bg. For adjacent ion stages the
+            # Saha-Boltzmann ratio n_l*/n_u* is linear in electron density, so
+            # apply the same current-density scaling used by the SEE rates.
+            lte_ratio_current = atom.lte_ratios_photoionization[iz, ic] * ne_scale
 
             # Get cross-section already interpolated on the frequency grid
             sigma_nu = atom.photoionization_alphas[ic, :]
 
             hnu_over_kT = h_CGS * freq_grid / (kB_CGS * atmosphere.temp[iz])  # dimensionless
             stim_factor = np.exp(-hnu_over_kT)  # exp(-h*nu / (kB*T))  -- correct parenthesization
-            emis += (2*h_CGS*freq_grid**3/c_CGS**2) * sigma_nu * (n_l_star/n_u_star) *\
+            emis += (2*h_CGS*freq_grid**3/c_CGS**2) * sigma_nu * lte_ratio_current *\
                   n_u * stim_factor
             abs +=  sigma_nu * \
-                (n_l - n_u*(n_l_star/n_u_star)*stim_factor)
+                (n_l - n_u*lte_ratio_current*stim_factor)
 
     # Add continuum contribution
     emis_c, abs_c = add_background_opacity(iz, freq_grid, atoms, atmosphere)
@@ -395,8 +436,12 @@ def add_background_opacity(iz: int,
                             atmosphere: Atmosphere) -> Tuple[np.ndarray, np.ndarray]:
     """
     Computes background continuum (emis_c, abs_c) using the complete
-    Wittmann/Mihalas opacity suite.  Under LTE: emis_c = kappa * B_nu.
-    Scattering is treated as absorption with S_nu = B_nu (valid for LTE bg).
+    Wittmann/Mihalas opacity suite.
+
+    Thermal absorption emits as kappa * B_nu; coherent scattering (Thomson + Rayleigh)
+    emits as sigma * J_nu, NOT sigma * B_nu, so the continuum source function is
+    (kappa*B + sigma*J)/(kappa + sigma). J_nu is the mean intensity from the previous
+    Lambda iteration -- see audit F-007 for the convergence implication.
     """
     T   = atmosphere.temp[iz]
     ne  = atmosphere.ne[iz]
@@ -418,33 +463,98 @@ def add_background_opacity(iz: int,
     n_He2 = sp['n_HeII_per_U'][iz]
     n_He3 = sp['n_HeIII'][iz]
 
+    # `atoms` is the list of ACTIVE NLTE atoms. Their bound-free transitions are already
+    # added by get_RT_coefficients, so they must not also be supplied by the LTE background
+    # (audit F-017).
+    #
+    # Build the set of (element, ionization stage) whose bound-free an active atom carries.
+    # The species a continuum represents is the stage of its LOWER level, so this stays
+    # correct for models whose upper level is the next ion's ground state.
+    active_bf = set()
+    for a in atoms:
+        elem = a.name.split("_")[0]
+        for cont in a.continua:
+            active_bf.add((elem, a.levels[cont.lower_level_index].ionization))
+
+    def _bg(species, value):
+        """Background density for `species`, or zero if an active atom already supplies it."""
+        return 0.0 if species in active_bf else value
+
+    h_atom = next((a for a in atoms if a.name == "H"), None)
+    n_H_bf_active = sum(1 for l in h_atom.levels if l.ionization == 0) if h_atom else 0
+
+    # The background continuum follows the NLTE hydrogen, as RH does (Background() reads
+    # atmos.H->n every iteration). Freezing it at LTE is wrong where it matters most: H-
+    # bound-free and free-free dominate the visible continuum and scale with the H I GROUND
+    # population, and this solver itself returns b_1 ~ 16 at the top of the reference model,
+    # so chi_continuum -- and with it chi_line/chi_total, the weight of Lambda*-bar -- was
+    # off by a comparable factor exactly in the chromosphere.
+    #
+    # Only two departure factors are needed, because every background H term is a monomial
+    # in one of two densities:
+    #   b_ground  n(H I, n=1)/LTE -- H- bf+ff, H2+, Rayleigh H and H2: ground-state processes
+    #   b_proton  n(H II)/LTE     -- H free-free
+    # The residual H bound-free left to the background (levels above the model atom's top,
+    # plus the (BOLTEX - EXLIM) lump) is collisionally locked to the continuum, so it follows
+    # n_p n_e rather than the ground state: b_ground would be the wrong factor there.
+    #
+    # n_HI_per_U is n(H I)/U. With U(H I) = 2 = g_1 the LTE ground population is
+    # 2*n_HI_per_U, so dividing the NLTE ground population by g_1 puts it back on the same
+    # per-U scale: the whole block is an exact identity when the populations are LTE.
+    n_H1_ground = n_H1
+    n_H1_upper = n_H1
+    if h_atom is not None:
+        neutral = [i for i, l in enumerate(h_atom.levels) if l.ionization == 0]
+        ionized = [i for i, l in enumerate(h_atom.levels) if l.ionization == 1]
+        if neutral:
+            g = min(neutral, key=lambda i: h_atom.levels[i].energy)
+            n1_lte = h_atom.lte_populations[iz, g]
+            if n1_lte > 0.0:
+                n_H1_ground = n_H1 * max(h_atom.populations[iz, g], 0.0) / n1_lte
+        if ionized:
+            np_lte = float(np.sum(h_atom.lte_populations[iz, ionized]))
+            np_nlte = float(np.sum(np.maximum(h_atom.populations[iz, ionized], 0.0)))
+            if np_lte > 0.0:
+                b_proton = np_nlte / np_lte
+                n_H2 = n_H2 * b_proton
+                # Saha: a continuum-coupled level population scales as n_p * n_e.
+                n_H1_upper = n_H1 * b_proton * (ne / max(atmosphere.ne_bg[iz], 1e-30))
+        # H- is in LTE with respect to the H I ground state and n_e (RH's convention).
+        n_Hm = n_Hm * (n_H1_ground / max(n_H1, 1e-300)) * (ne / max(atmosphere.ne_bg[iz], 1e-30))
+
     kappa = np.zeros_like(freq_grid)
-    kappa += _opac_h_hydrogenic(freq_grid, FREQLG, T, TLOG, TKEV, HTK, EHVKT, STIM, ne, n_H1, n_H2)
-    kappa += _opac_h_minus_wittmann(freq_grid, T, TKEV, ne, EHVKT, n_H1, n_Hm)
-    kappa += _opac_h2plus(freq_grid, FREQLG, FREQ15, TKEV, STIM, n_H1, n_H2)
+    kappa += _opac_h_hydrogenic(freq_grid, FREQLG, T, TLOG, TKEV, HTK, EHVKT, STIM, ne,
+                                n_H1_upper, n_H2, skip_bf_levels=n_H_bf_active)
+    kappa += _opac_h_minus_wittmann(freq_grid, T, TKEV, ne, EHVKT, n_H1_ground, n_Hm)
+    kappa += _opac_h2plus(freq_grid, FREQLG, FREQ15, TKEV, STIM, n_H1_ground, n_H2)
     kappa += _opac_he1(freq_grid, FREQLG, T, TLOG, TKEV, EHVKT, STIM, ne, n_He1, n_He2)
     kappa += _opac_he2(freq_grid, FREQLG, T, TLOG, TKEV, EHVKT, STIM, ne, n_He2, n_He3)
     kappa += _opac_he_minus_ff(freq_grid, T, ne, n_He1)
 
     if T < 12000.0:
         kappa += _opac_metals_cool(freq_grid, FREQLG, T, TLOG, TKEV, HTK, STIM,
-                                    sp['n_CI_per_U'][iz], sp['n_MgI_per_U'][iz],
-                                    sp['n_AlI_per_U'][iz], sp['n_SiI_per_U'][iz],
-                                    sp['n_FeI_per_U'][iz])
+                                    _bg(("C",  0), sp['n_CI_per_U'][iz]),
+                                    _bg(("Mg", 0), sp['n_MgI_per_U'][iz]),
+                                    _bg(("Al", 0), sp['n_AlI_per_U'][iz]),
+                                    _bg(("Si", 0), sp['n_SiI_per_U'][iz]),
+                                    _bg(("Fe", 0), sp['n_FeI_per_U'][iz]))
     if T < 30000.0:
         kappa += _opac_metals_luke(freq_grid, FREQLG, T, TLOG, TKEV, STIM,
-                                    sp['n_NI_per_U'][iz], sp['n_OI_per_U'][iz],
-                                    sp['n_MgII_per_U'][iz], sp['n_SiII_per_U'][iz],
-                                    sp['n_CaII_per_U'][iz])
+                                    _bg(("N",  0), sp['n_NI_per_U'][iz]),
+                                    _bg(("O",  0), sp['n_OI_per_U'][iz]),
+                                    _bg(("Mg", 1), sp['n_MgII_per_U'][iz]),
+                                    _bg(("Si", 1), sp['n_SiII_per_U'][iz]),
+                                    _bg(("Ca", 1), sp['n_CaII_per_U'][iz]))
 
     sigma  = 0.6653e-24 * ne
-    sigma += _opac_rayleigh_h(freq_grid, n_H1)
+    sigma += _opac_rayleigh_h(freq_grid, n_H1_ground)
     sigma += _opac_rayleigh_he(freq_grid, n_He1)
-    sigma += _opac_rayleigh_h2(freq_grid, T, TLOG, TKEV, n_H1)
+    sigma += _opac_rayleigh_h2(freq_grid, T, TLOG, TKEV, n_H1_ground)
 
     # total  = kappa + sigma
     # return total * B, total
     opp = kappa + sigma
+    # TO CHECK: Difference between J_nu and B?
     ems = kappa*B + sigma*atmosphere.J_nu[iz, :]
     return ems, opp
 
@@ -454,8 +564,17 @@ def add_background_opacity(iz: int,
 # ===========================================================================
 
 def _opac_h_hydrogenic(freq, FREQLG, T, TLOG, TKEV, HTK, EHVKT, STIM,
-                        ne, n_H1, n_H2):
-    """H bound-free (8 levels, Coulomb) + H free-free.  Port of wittmann.HOP."""
+                        ne, n_H1, n_H2, skip_bf_levels=0):
+    """
+    H bound-free (8 levels, Coulomb) + H free-free.  Port of wittmann.HOP.
+
+    `skip_bf_levels` omits the bound-free edges of the n = 1 .. skip_bf_levels levels,
+    for use when hydrogen is an ACTIVE NLTE atom whose own continua are already added by
+    get_RT_coefficients. Without this the same hydrogen bound-free opacity is counted
+    twice -- measured as a factor ~2.0 in the Lyman continuum (audit F-017). The free-free
+    term and the higher levels are always retained, since the active model does not carry
+    them. RH and Lightweaver exclude active atoms from the background for the same reason.
+    """
     FREQ3 = (freq * 1.0e-10) ** 3
     CFREE = 3.6919e-22 / FREQ3
     FREET = ne * CFREE * n_H2 / np.sqrt(T)
@@ -470,7 +589,9 @@ def _opac_h_hydrogenic(freq, FREQLG, T, TLOG, TKEV, HTK, EHVKT, STIM,
     GAUNT = _coulff_vec(TLOG, FREQLG, NZ=1)
     H  = (CONT[6]*BOLT[6] + CONT[7]*BOLT[7]
           + (BOLTEX - EXLIM)*C + GAUNT*FREET) * STIM
-    H += np.sum(CONT[:6] * BOLT[:6, np.newaxis], axis=0) * (1.0 - EHVKT)
+    lo = min(int(skip_bf_levels), 6)          # CONT[:6] holds n = 1..6
+    if lo < 6:
+        H += np.sum(CONT[lo:6] * BOLT[lo:6, np.newaxis], axis=0) * (1.0 - EHVKT)
     return np.maximum(H, 0.0)
 
 
@@ -522,12 +643,23 @@ def _opac_he1(freq, FREQLG, T, TLOG, TKEV, EHVKT, STIM, ne, n_He1, n_He2):
                     81.35 - 3.5*FREQLG,  12.69 - 1.54*FREQLG,
                     23.85 - 1.86*FREQLG, 49.30 - 2.60*FREQLG,
                     85.20 - 3.69*FREQLG, 58.81 - 2.89*FREQLG])
-    TRANS = np.zeros_like(dum)
-    for nmin_idx in range(10):
-        if np.any(freq >= _HE1_FREQ0[nmin_idx]):
-            above = freq >= _HE1_FREQ0[nmin_idx]
-            TRANS[nmin_idx:, above] = np.exp(np.clip(dum[nmin_idx:, above], -300.0, 300.0))
-            break
+    # Kurucz/Wittmann HE1OP selects, for EACH photon, the LOWEST level index whose edge
+    # frequency the photon exceeds, then populates TRANS from that level upward:
+    #     DO NMIN=1,10 ; IF (FREQ .GE. HE1FREQ0(NMIN)) GO TO 11 ; ...
+    #     11 DO N=NMIN,10 ; TRANS(N)=EXP(DUM(N))
+    # That choice is per frequency, and _HE1_FREQ0 is NOT monotonic (entry 7 = 8.32e14 sits
+    # above entries 5, 6), so it cannot be hoisted out of the frequency loop.
+    #
+    # This previously broke out of the loop at the first nmin_idx for which ANY grid point
+    # qualified -- always nmin_idx = 0, since the grid reaches beyond the 5.945e15 Hz edge --
+    # and then applied TRANS only where that same condition held. The result was He I
+    # bound-free evaluated at 15 of 1619 grid points and silently dropped at the other 1310,
+    # spanning 51.6-825.4 nm. Found by the Fortran port (nlte_standalone/PARITY.md).
+    nmin = np.full(freq.shape, 10, dtype=int)
+    for j in range(9, -1, -1):
+        nmin = np.where(freq >= _HE1_FREQ0[j], j, nmin)
+    TRANS = np.where(np.arange(10)[:, np.newaxis] >= nmin[np.newaxis, :],
+                     np.exp(np.clip(dum, -300.0, 300.0)), 0.0)
     GAUNT = _coulff_vec(TLOG, FREQLG, NZ=1)
     HE1 = ((EX - EXLIM)*C + np.sum(TRANS*BOLT, axis=0)
            + GAUNT*FREET*CFREE) * STIM
@@ -590,12 +722,20 @@ def _opac_rayleigh_h2(freq, T, TLOG, TKEV, n_H1):
 def _seaton(FREQ0, XSECT, POWER, A, freq):
     """Seaton photoionization cross-section."""
     ratio = FREQ0 / freq
-    return XSECT * (A + (1.0-A)*ratio) * ratio ** (int(2.0*POWER + 0.01) // 2)
+    return XSECT * (A + (1.0-A)*ratio) * ratio ** (0.5 * int(2.0*POWER + 0.01))
 
 
 def _opac_metals_cool(freq, FREQLG, T, TLOG, TKEV, HTK, STIM,
                        n_C1, n_Mg1, n_Al1, n_Si1, n_Fe1):
-    """C I, Mg I, Al I, Si I, Fe I.  Port of wittmann.COOLOP. Active T<12000 K."""
+    """
+    C I, Mg I, Al I, Si I, Fe I.  Port of wittmann.COOLOP. Active T<12000 K.
+
+    Any species that an active NLTE atom already supplies must be passed as 0.0 (audit
+    F-017). Note the Peach/Wittmann cross-sections are totals over ALL levels of the
+    species, so suppressing one drops the contribution of levels the model atom does not
+    carry as well. That is the same trade-off RH and Lightweaver make when an atom is set
+    active, and is preferable to counting the modelled levels twice.
+    """
     out = np.zeros_like(freq)
     # C I
     C1240 = 5.0 * np.exp(-1.264/TKEV); C1444 = np.exp(-2.683/TKEV)
@@ -625,7 +765,12 @@ def _opac_metals_cool(freq, FREQLG, T, TLOG, TKEV, HTK, STIM,
 
 def _opac_metals_luke(freq, FREQLG, T, TLOG, TKEV, STIM,
                        n_N1, n_O1, n_Mg2, n_Si2, n_Ca2):
-    """N I, O I, Mg II, Si II, Ca II.  Port of wittmann.LUKEOP. Active T<30000 K."""
+    """
+    N I, O I, Mg II, Si II, Ca II.  Port of wittmann.LUKEOP. Active T<30000 K.
+
+    Any species that an active NLTE atom already supplies must be passed as 0.0, so its
+    bound-free edges are not counted both here and in get_RT_coefficients (audit F-017).
+    """
     out = np.zeros_like(freq)
     # N I
     C1130 = 6.0*np.exp(-3.575/TKEV); C1020 = 10.0*np.exp(-2.384/TKEV)
@@ -702,12 +847,14 @@ def add_background_opacity_old(iz: int,
         # Ported from cont_opacity.f90 (Dalgarno 1962 fit)
         sigma_rayleigh = opac_rayleigh_h_dalgarno(freq_grid)
         kappa_rayleigh = n_H_I * sigma_rayleigh
+        # TO CHECK: Difference between J_nu and B?
         emis_c += kappa_rayleigh * atmosphere.J_nu[iz, :]
         abs_c += kappa_rayleigh
     
     # --- Scattering (Thomson & Rayleigh) ---
     # Thomson scattering (electrons)
     kappa_thomson = atmosphere.ne[iz] * (8*np.pi/3)*((q_e_CGS/c_CGS)**4)/m_e_CGS**2
+    # TO CHECK: Difference between J_nu and B?
     emis_c += kappa_thomson * atmosphere.J_nu[iz, :]
     abs_c += kappa_thomson
 
